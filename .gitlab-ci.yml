@@ -1,0 +1,196 @@
+image: alpine:3.20
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  APP_NAME: "hello-demo"
+  LANG: "python"                   # python|node|java
+  SEMVER: "1.0.0"
+  REGISTRY: $CI_REGISTRY
+  IMAGE: $CI_REGISTRY_IMAGE/$APP_NAME
+  TAG: "$SEMVER-$CI_COMMIT_SHORT_SHA"
+
+stages:
+  - prepare
+  - sast
+  - dep_scan
+  - secret_scan
+  - iac_scan
+  - test
+  - build
+  - sbom
+  - container_scan
+  - sign
+  - push
+  - deploy
+
+include:
+  - template: Security/SAST.gitlab-ci.yml
+  - template: Security/Dependency-Scanning.gitlab-ci.yml
+  - template: Security/Secret-Detection.gitlab-ci.yml
+  - template: Security/Container-Scanning.gitlab-ci.yml
+  - template: Security/License-Scanning.gitlab-ci.yml
+
+.docker-tools: &docker-tools
+  image: docker:26.1.3
+  services: [ "docker:26.1.3-dind" ]
+  variables: { DOCKER_HOST: tcp://docker:2375 }
+
+prepare:
+  stage: prepare
+  image: alpine:3.20
+  script:
+    - apk add --no-cache bash curl jq git python3 py3-pip nodejs npm
+
+# SAST (extra)
+bandit_sast:
+  stage: sast
+  image: python:3.12-slim
+  rules: [ { if: '$LANG == "python"' } ]
+  script:
+    - pip install bandit
+    - bandit -q -r app/python || true
+  artifacts: { when: always, paths: [ "bandit.log" ] }
+
+# Dependency (extra)
+pip_audit:
+  stage: dep_scan
+  image: python:3.12-slim
+  rules: [ { if: '$LANG == "python"' } ]
+  script:
+    - pip install pip-audit -q
+    - pip-audit -r app/python/requirements.txt --progress-spinner=off || true
+  artifacts: { when: always, paths: [ "pip-audit.json" ] }
+
+# Secret scan (extra)
+gitleaks_scan:
+  stage: secret_scan
+  image: zricethezav/gitleaks:latest
+  script:
+    - gitleaks detect --no-banner -v -s . -c .config/gitleaks.toml -r gitleaks.sarif --report-format sarif || true
+  artifacts: { when: always, paths: [ "gitleaks.sarif" ] }
+
+# IaC
+tfsec_scan:
+  stage: iac_scan
+  image: aquasec/tfsec:latest
+  script: [ "tfsec --no-color --soft-fail ./infra" ]
+  artifacts: { when: always, paths: [ "tfsec.sarif" ], expire_in: 1 week }
+  allow_failure: true
+
+checkov_scan:
+  stage: iac_scan
+  image: bridgecrew/checkov:latest
+  script: [ "checkov -d infra --framework terraform --quiet --soft-fail --output sarif > checkov.sarif || true" ]
+  artifacts: { when: always, paths: [ "checkov.sarif" ], expire_in: 1 week }
+  allow_failure: true
+
+# Unit tests
+unit_tests_python:
+  stage: test
+  image: python:3.12-slim
+  rules: [ { if: '$LANG == "python"' } ]
+  script:
+    - pip install -r app/python/requirements.txt pytest
+    - pytest -q
+
+unit_tests_node:
+  stage: test
+  image: node:20-alpine
+  rules: [ { if: '$LANG == "node"' } ]
+  script:
+    - cd app/node && npm install && npm test
+
+unit_tests_java:
+  stage: test
+  image: maven:3.9-eclipse-temurin-17
+  rules: [ { if: '$LANG == "java"' } ]
+  script:
+    - mvn -q -e -B -DskipTests=false -f app/java/pom.xml test || true
+
+# Build
+build_image:
+  stage: build
+  <<: *docker-tools
+  script:
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - docker build -f docker/Dockerfile.$LANG -t "$IMAGE:$TAG" .
+  artifacts:
+    reports: { dotenv: [build.env] }
+  after_script:
+    - echo "IMAGE=$IMAGE" > build.env
+    - echo "TAG=$TAG" >> build.env
+
+# SBOM
+generate_sbom:
+  stage: sbom
+  <<: *docker-tools
+  needs: [ build_image ]
+  script:
+    - docker pull "$IMAGE:$TAG"
+    - wget -qO /tmp/syft_install.sh https://raw.githubusercontent.com/anchore/syft/main/install.sh
+    - sh /tmp/syft_install.sh -b /usr/local/bin
+    - syft "$IMAGE:$TAG" -o spdx-json > sbom.spdx.json
+  artifacts: { paths: [ sbom.spdx.json ] }
+
+# Container scan (Trivy in addition to GitLab template)
+trivy_scan:
+  stage: container_scan
+  <<: *docker-tools
+  needs: [ build_image ]
+  allow_failure: false
+  script:
+    - wget -qO - https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+    - trivy image --exit-code 1 --scanners vuln,secret --severity CRITICAL,HIGH "$IMAGE:$TAG"
+
+# Sign + attest
+sign_and_attest:
+  stage: sign
+  <<: *docker-tools
+  needs: [ generate_sbom ]
+  variables: { COSIGN_EXPERIMENTAL: "true" }
+  script:
+    - COSIGN_VERSION=v2.4.1
+    - wget -q https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64
+    - install cosign-linux-amd64 /usr/local/bin/cosign
+    - cosign login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD"
+    - cosign sign --yes "$IMAGE:$TAG"
+    - cosign attest --yes --predicate sbom.spdx.json --type spdx "$IMAGE:$TAG"
+    - |
+      cat > provenance.json <<EOF
+      {"buildType":"gitlab-ci","builder":{"id":"$CI_SERVER_URL"},
+       "invocation":{"id":"$CI_PIPELINE_ID","repo":"$CI_PROJECT_URL","commit":"$CI_COMMIT_SHA"}}
+      EOF
+    - cosign attest --yes --predicate provenance.json --type slsaprovenance "$IMAGE:$TAG"
+  artifacts: { paths: [ sbom.spdx.json, provenance.json ] }
+
+# Push
+push_image:
+  stage: push
+  <<: *docker-tools
+  needs: [ sign_and_attest ]
+  script:
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - docker push "$IMAGE:$TAG"
+
+# Deploy
+deploy_dev:
+  stage: deploy
+  image: hashicorp/terraform:1.8
+  rules: [ { if: '$CI_COMMIT_BRANCH == "develop"' } ]
+  needs: [ push_image ]
+  script:
+    - terraform -chdir=infra init -upgrade
+    - terraform -chdir=infra apply -auto-approve         -var="aws_region=ap-southeast-2"         -var="environment=dev"         -var="app_name=$APP_NAME"         -var="vpc_id=$VPC_ID"         -var='public_subnet_ids=["'"$SUBNET_A"'", "'"$SUBNET_B"'"]'         -var="image_url=$IMAGE:$TAG"
+
+deploy_prod:
+  stage: deploy
+  image: hashicorp/terraform:1.8
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+      allow_failure: false
+  needs: [ push_image ]
+  script:
+    - terraform -chdir=infra init -upgrade
+    - terraform -chdir=infra apply -auto-approve         -var="aws_region=ap-southeast-2"         -var="environment=prod"         -var="app_name=$APP_NAME"         -var="vpc_id=$VPC_ID"         -var='public_subnet_ids=["'"$SUBNET_A"'", "'"$SUBNET_B"'"]'         -var="image_url=$IMAGE:$TAG"

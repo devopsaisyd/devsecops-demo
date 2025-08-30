@@ -1,0 +1,20 @@
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-image-signature
+spec:
+  validationFailureAction: Enforce
+  rules:
+  - name: verify-signature
+    match:
+      any:
+      - resources:
+          kinds: ["Pod"]
+          namespaces: ["prod-*"]
+    verifyImages:
+    - imageReferences:
+      - "registry.gitlab.com/*/*"
+      verifyDigest: true
+      attestations:
+      - type: https://spdx.dev/Document
+      sigstore: {}
